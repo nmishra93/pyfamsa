@@ -3,6 +3,7 @@
 
 # --- C imports --------------------------------------------------------------
 
+from libcpp cimport bool
 from libcpp.memory cimport shared_ptr, unique_ptr
 from libcpp.vector cimport vector
 
@@ -43,6 +44,7 @@ cdef class Alignment:
 cdef class Aligner:
     cdef          unique_ptr[CParams] _params
     cdef readonly ScoringMatrix       scoring_matrix
+    cdef          bool[25]            _seq_mask    # pre-computed per-symbol validity mask
 
     cdef int _copy_matrix(self, CFAMSA* famsa) except 1 nogil
     cdef int _check_sequences(self, vector[CSequence]& seqvec) except 1 nogil

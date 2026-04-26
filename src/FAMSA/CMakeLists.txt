@@ -109,6 +109,11 @@ set(FAMSA_SOURCES
 
     src/core/params.cpp
     src/core/profile.cpp
+    # profile_par.cpp defines ParAlignSeqProf / ParAlignProfProf whose declarations
+    # in profile.h are guarded by #ifndef NO_PROFILE_PAR.  When NO_PROFILE_PAR is
+    # set (see root CMakeLists.txt) the declarations are absent and the file fails
+    # to compile.  Exclude it; profile.cpp still uses the ATP for ConstructProfile
+    # and FinalizeGaps which are always compiled.
     # src/core/profile_par.cpp
     src/core/profile_seq.cpp
     src/core/sequence.cpp
@@ -118,7 +123,24 @@ patch_sources(FAMSA_SOURCES FAMSA_PATCHED_SOURCES)
 
 # --- Detect SIMD compiler support ---------------------------------------------
 
-if(HAVE_AVX2)
+if(HAVE_AVX512)
+    message(STATUS "Building FAMSA with AVX-512 support")
+    set(SIMD "AVX512")
+    set(FAMSA_SIMD_SOURCES
+        src/lcs/lcsbp.cpp
+        src/lcs/lcsbp.h
+        src/lcs/lcsbp_classic.cpp
+        src/lcs/lcsbp_classic.h
+        src/simd/lcsbp_avx_intr.cpp
+        src/simd/lcsbp_avx_intr.h
+        src/simd/lcsbp_avx2_intr.cpp
+        src/simd/lcsbp_avx2_intr.h
+        src/simd/lcsbp_avx512_intr.cpp
+        src/simd/lcsbp_avx512_intr.h
+        src/simd/utils_avx.cpp
+        src/simd/utils_avx2.cpp
+    )
+elseif(HAVE_AVX2)
     message(STATUS "Building FAMSA with AVX2 support")
     set(SIMD "AVX2")
     set(FAMSA_SIMD_SOURCES
@@ -202,6 +224,25 @@ if(SIMD)
     foreach(_flag IN LISTS IMPL_FLAGS)
         target_compile_options(famsa_lcs PRIVATE ${_flag})
     endforeach()
+    # The AVX-512 LCS kernel uses _mm512_movm_epi64 which requires AVX-512DQ.
+    # Additionally, famsa (not famsa_lcs) also inherits SIMD_AVX512 via PUBLIC
+    # linkage, which causes cpuid.h to include <immintrin.h>.  So we need the
+    # ISA flags on famsa too, to avoid "inlining failed" errors on intrinsics
+    # that GCC marks always_inline.  This mirrors what the upstream FAMSA
+    # makefile does (ARCH_FLAGS applies globally).
+    if(SIMD STREQUAL "AVX512")
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag(-mavx512dq HAVE_AVX512DQ)
+        if(HAVE_AVX512DQ)
+            target_compile_options(famsa_lcs PRIVATE -mavx512dq)
+            target_compile_options(famsa     PRIVATE -mavx512dq)
+        endif()
+        # Propagate the base AVX-512 + AVX2 ISA flags to famsa as well
+        string(REPLACE " " ";" _AVX512_FLAGS ${AVX512_C_FLAGS})
+        foreach(_flag IN LISTS _AVX512_FLAGS)
+            target_compile_options(famsa PRIVATE ${_flag})
+        endforeach()
+    endif()
 endif()
 
 if(HAVE_POPCNT)

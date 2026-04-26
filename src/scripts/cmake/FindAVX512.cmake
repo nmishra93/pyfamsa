@@ -39,7 +39,7 @@ int foo() {
     __mmask64 result = _mm512_cmpeq_epi8_mask(vOne,vOne);
     return result;
 }
-int main(void) { return (int)foo(); }
+int main(void) { (void)foo(); return 0; }
 ")
 
 # if these are set then do not try to find them again,
@@ -60,7 +60,11 @@ else()
     )
   endif()
 
-  include(CheckCSourceCompiles)
+  # Use check_c_source_runs (not check_c_source_compiles) so that the test
+  # binary is actually executed on the build host.  GCC accepts -mavx512f
+  # on any CPU, so a compile-only check always returns true even on machines
+  # without AVX-512 hardware, producing a binary that crashes with SIGILL.
+  include(CheckCSourceRuns)
 
   foreach(FLAG IN LISTS AVX512_C_FLAG_CANDIDATES)
     set(SAFE_CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
@@ -69,7 +73,7 @@ else()
     if(NOT CMAKE_REQUIRED_QUIET)
       message(STATUS "Try AVX512 C flag = [${FLAG}]")
     endif()
-    check_c_source_compiles("${AVX512_C_TEST_SOURCE}" HAVE_AVX512)
+    check_c_source_runs("${AVX512_C_TEST_SOURCE}" HAVE_AVX512)
     set(CMAKE_REQUIRED_FLAGS "${SAFE_CMAKE_REQUIRED_FLAGS}")
     if(HAVE_AVX512)
       set(AVX512_C_FLAGS_INTERNAL "${FLAG}")

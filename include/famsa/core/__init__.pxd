@@ -42,4 +42,5 @@ cdef extern from "core/defs.h" namespace "instruction_set_t" nogil:
         sse42
         avx
         avx2
+        avx512
         neon

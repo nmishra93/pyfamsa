@@ -687,6 +687,34 @@ cdef class Aligner:
             ty = type(scoring_matrix).__name__
             raise TypeError(f"expected str or ScoringMatrix, found {ty}")
 
+        # Pre-compute integer score matrix and sequence-validity mask once here
+        # so that the hot-path _copy_matrix/_check_sequences methods never need
+        # to touch the Python ScoringMatrix object (enabling true nogil safety).
+        cdef size_t        _i, _j, _a, _b
+        cdef char*         _q
+        cdef size_t[25]    _colmap
+        cdef const float** _fmat  = self.scoring_matrix.matrix_ptr()
+        cdef const char*   _abc   = self.scoring_matrix.alphabet_ptr()
+        cdef size_t        _size  = self.scoring_matrix.size()
+
+        self._params.get().score_matrix.assign(NO_AMINOACIDS, vector[score_t](NO_AMINOACIDS, 0))
+        self._params.get().score_vector.assign(NO_AMINOACIDS, 0)
+        fill(&self._seq_mask[0], &self._seq_mask[25], False)
+
+        for _i in range(_size):
+            _q = find(&mapping_table[0], &mapping_table[25], _abc[_i])
+            if _q == mapping_table + NO_AMINOACIDS + 1:
+                raise ValueError("invalid character in scoring matrix")
+            _colmap[_i] = <size_t>(_q - mapping_table)
+            self._seq_mask[_colmap[_i]] = True
+
+        for _i in range(_size):
+            _a = _colmap[_i]
+            self._params.get().score_vector[_a] = <score_t> roundf(cost_cast_factor * _fmat[_i][_i])
+            for _j in range(_size):
+                _b = _colmap[_j]
+                self._params.get().score_matrix[_a][_b] = <score_t> roundf(cost_cast_factor * _fmat[_i][_j])
+
     def __reduce__(self):
         args = { arg: getattr(self, arg) for arg in _ALIGNER_DEFAULTS.keys() }
         return functools.partial(type(self), **args), ()
@@ -844,73 +872,28 @@ cdef class Aligner:
     # --- Methods ------------------------------------------------------------
 
     cdef int _copy_matrix(self, CFAMSA* famsa) except 1 nogil:
-        cdef size_t        i
-        cdef size_t        j
-        cdef size_t        a
-        cdef size_t        b
-        cdef char*         q
-        cdef size_t[25]    colmap
-        cdef size_t        size   = self.scoring_matrix.size()
-        cdef const float** matrix = self.scoring_matrix.matrix_ptr()
-        cdef const char*   abc    = self.scoring_matrix.alphabet_ptr()
-
-        assert abc != NULL
-        assert matrix != NULL
-        assert matrix[0] != NULL
-
-        assert famsa.score_vector.size() == NO_AMINOACIDS
-        assert famsa.score_matrix.size() == NO_AMINOACIDS
-
-        # map the columns of the ScoringMatrix object to the indices
-        # of the FAMSA ALPHABET (stored in mapping_table).
-        for i in range(size):
-            q = find(&mapping_table[0], &mapping_table[25], abc[i])
-            if q == mapping_table + NO_AMINOACIDS + 1:
-                raise ValueError("invalid character in scoring matrix")
-            colmap[i] = <size_t> (q - mapping_table)
-
-        # clear the matrix
-        fill(famsa.score_vector.begin(), famsa.score_vector.end(), 0.0)
+        # Copy the pre-computed integer matrix from _params into the freshly
+        # constructed CFAMSA object, overwriting its initScoreMatrix() result.
+        cdef size_t i
+        famsa.score_vector = self._params.get().score_vector
         for i in range(NO_AMINOACIDS):
-            fill(famsa.score_matrix[i].begin(), famsa.score_matrix[i].end(), 0.0)
-
-        # fill the matrix by mapping columns from the ScoringMatrix
-        for i in range(size):
-            a = colmap[i]
-            famsa.score_vector[a] = <score_t> roundf(cost_cast_factor * matrix[i][i])
-            for j in range(size):
-                b = colmap[j]
-                famsa.score_matrix[a][b] = <score_t> roundf(cost_cast_factor * matrix[i][j])
-
+            famsa.score_matrix[i] = self._params.get().score_matrix[i]
         return 0
 
     cdef int _check_sequences(self, vector[CSequence]& seqvec) except 1 nogil:
         cdef size_t      i
         cdef size_t      j
-        cdef bool[25]    mask
         cdef symbol_t    s
         cdef CSequence*  cseq = NULL
-        cdef const char* abc  = self.scoring_matrix.alphabet_ptr()
-        cdef size_t      size = self.scoring_matrix.size()
 
-        # create a mask saying which sequence symbols are supported by
-        # the current scoring matrix
-        fill(&mask[0], &mask[25], False)
-        for i in range(size):
-            q = find(&mapping_table[0], &mapping_table[25], abc[i])
-            if q == mapping_table + NO_AMINOACIDS + 1:
-                raise ValueError("invalid character in scoring matrix")
-            mask[<size_t> (q - mapping_table)] = True
-        # mask[UNKNOWN_SYMBOL] = True
-
-        # validate sequences
+        # validate sequences against the pre-computed symbol mask
         for i in range(seqvec.size()):
             cseq = &seqvec[i]
             if not cseq.extra_symbols.empty():
                 raise ValueError(f"invalid character in sequence {i}: {chr(cseq.extra_symbols[0].second)!r} at position {cseq.extra_symbols[0].first}")
             for j in range(cseq.length):
                 s = cseq.data[j]
-                if not mask[s]:
+                if not self._seq_mask[s]:
                     raise ValueError(f"invalid character in sequence {i}: {chr(mapping_table[s])!r} ({s}) at position {j}")
 
     cpdef Alignment align(self, object sequences):
@@ -947,18 +930,26 @@ cdef class Aligner:
         cdef CSequence                cseq
         cdef CSequence*               cseqptr
         cdef vector[CSequence]        seqvec
+        cdef vector[CSequence*]       raw_ptrs
         cdef vector[CGappedSequence*] gapvec
         cdef const float**            matrix
+        cdef list                     seq_refs  # keeps Sequence objects alive during nogil
         cdef Alignment                alignment = Alignment.__new__(Alignment)
         cdef CFAMSA*                  famsa     = new CFAMSA(self._params.get()[0])
 
         try:
-            # copy the aligner input and record sequence order
-            for i, sequence in enumerate(sequences):
-                cseq = CSequence(sequence._cseq.get()[0])
-                cseq.sequence_no = cseq.original_no = i
-                seqvec.push_back(move(cseq))
+            # Materialize any generator into a list so that the Sequence objects
+            # (and their shared_ptr owners) stay alive during the subsequent nogil
+            # block.  Without this, generator-sourced Sequences are released after
+            # each iteration, turning raw_ptrs into dangling pointers.
+            seq_refs = list(sequences)
+            for sequence in seq_refs:
+                raw_ptrs.push_back(sequence._cseq.get())
             with nogil:
+                for i in range(raw_ptrs.size()):
+                    cseq = CSequence(raw_ptrs[i][0])
+                    cseq.sequence_no = cseq.original_no = i
+                    seqvec.push_back(move(cseq))
                 # validate the sequences against the scoring matrix alphabet
                 self._check_sequences(seqvec)
                 # copy score matrix weights
@@ -1045,20 +1036,25 @@ cdef class Aligner:
         cdef Sequence                          sequence
         cdef CSequence                         cseq
         cdef vector[CSequence]                 seqvec
+        cdef vector[CSequence*]                raw_ptrs2
         cdef vector[CSequence*]                ptrvec
         cdef shared_ptr[AbstractTreeGenerator] gen
         cdef vector[int]                       og2map
         cdef const float**                     matrix
+        cdef list                              seq_refs2
         cdef CFAMSA*                           famsa    = new CFAMSA(self._params.get()[0])
         cdef GuideTree                         tree     = GuideTree.__new__(GuideTree)
 
         try:
-            # copy the aligner input and record original order
-            for i, sequence in enumerate(sequences):
-                cseq = CSequence(sequence._cseq.get()[0])
-                cseq.sequence_no = cseq.original_no = i
-                seqvec.push_back(move(cseq))
+            # Materialize any generator to keep Sequence objects alive during nogil.
+            seq_refs2 = list(sequences)
+            for sequence in seq_refs2:
+                raw_ptrs2.push_back((<Sequence> sequence)._cseq.get())
             with nogil:
+                for i in range(raw_ptrs2.size()):
+                    cseq = CSequence(raw_ptrs2[i][0])
+                    cseq.sequence_no = cseq.original_no = i
+                    seqvec.push_back(move(cseq))
                 # copy score matrix weights
                 self._copy_matrix(famsa)
                 # validate the sequences against the scoring matrix alphabet
