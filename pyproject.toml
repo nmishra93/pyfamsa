@@ -95,7 +95,7 @@ cmake.define.CMAKE_LINKER_TYPE = "mold"
 before-build = "pip install scikit-build-core cython scoring-matrices"
 build-frontend = { name = "pip", args = ["--no-build-isolation"] }
 build-verbosity = 1
-free-threaded-support = false
+skip = "cp38-* cp39-* cp310-* cp*t-*"
 test-command = "python -m unittest pyfamsa.tests -v"
 test-extras = ["test"]
 
